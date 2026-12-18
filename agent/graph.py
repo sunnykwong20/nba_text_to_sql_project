@@ -7,7 +7,8 @@ from nodes import (
     format_response, 
     give_up,
     refuse_out_of_scope,
-    check_scope
+    check_scope,
+    select_check_sql
 )
 
 from state import (
@@ -52,6 +53,18 @@ def route_after_execute(state: AgentState):
         else:
             return "END"
 
+def route_after_select_check(state: AgentState):
+    attempts = state['attempts']
+    error = state['error']
+
+    if error:
+        if attempts < 3:
+            return "generate_sql"
+        else:
+            return "give_up"
+    return "execute_sql"
+
+
 text_to_sql_builder = StateGraph(AgentState)
 
 ## Adds necessary nodes
@@ -62,13 +75,14 @@ text_to_sql_builder.add_node("execute_sql",execute_sql)
 text_to_sql_builder.add_node("format_response",format_response)
 text_to_sql_builder.add_node("give_up",give_up)
 text_to_sql_builder.add_node("refuse_out_of_scope",refuse_out_of_scope)
+text_to_sql_builder.add_node("select_check_sql",select_check_sql)
 
 ## Makes the start
 text_to_sql_builder.add_edge(START,"check_scope")
 
 ## Makes edges
 text_to_sql_builder.add_edge("identify_schema","generate_sql")
-text_to_sql_builder.add_edge("generate_sql","execute_sql")
+text_to_sql_builder.add_edge("generate_sql","select_check_sql")
 
 ## Makes conditional edges
 
@@ -82,8 +96,19 @@ text_to_sql_builder.add_conditional_edges(
         }
 )
 
+### Conditional edge 2: makes conditional adge for select_check_sql
+text_to_sql_builder.add_conditional_edges(
+        "select_check_sql" ## source node 
+        , route_after_select_check ## function used to define the next path
+        , {                      # Path map: maps router output -> node name
+            "generate_sql": "generate_sql"
+            , "give_up": "give_up"
+            , "execute_sql":"execute_sql"
+        }
+)
 
-### Conditional edge 2: makes conditional adge for execute_sql
+
+### Conditional edge 3: makes conditional adge for execute_sql
 text_to_sql_builder.add_conditional_edges(
         "execute_sql" ## source node 
         , route_after_execute ## function used to define the next path

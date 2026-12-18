@@ -3,6 +3,8 @@ from pydantic import BaseModel, Field
 from langchain_anthropic import ChatAnthropic
 import json
 
+import re
+
 import logging
 
 from helpers import get_full_schema_ddl, get_schema_ddl_for_tables, run_sql
@@ -11,6 +13,7 @@ from state import AgentState
 from pathlib import Path
 import os
 from dotenv import load_dotenv
+
 
 from prompts import (
     SCHEMA_LINKING_PROMPT,
@@ -50,7 +53,7 @@ def check_scope(state: AgentState) -> dict:
     question = state['question']
 
     ### Gets table list
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     cursor = conn.cursor()
     sql_str = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
     table_list = [row['name'] for row in run_sql(cursor=cursor,sql_str = sql_str)]
@@ -72,7 +75,7 @@ def identify_schema(state: AgentState) -> dict:
 
     question = state["question"]
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     cursor = conn.cursor()
     schema = get_full_schema_ddl(cursor)
     conn.close()
@@ -100,7 +103,7 @@ def generate_sql(state: AgentState) -> dict:
     prev_sql = state['sql']
 
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     cursor = conn.cursor()
 
     ## Gets the schema needed for only the tables needed
@@ -110,15 +113,44 @@ def generate_sql(state: AgentState) -> dict:
 
     ## Checks if there is an error. This will impact what is in the next node
     if error:
-        prompt = generate_sql_prompt_no_error.format(schema=schema, question=question, variables = variables)
-        result = generate_sql_llm.invoke(prompt)
-
-    else: 
         prompt = generate_sql_prompt_error.format(schema=schema, question=question, variables = variables, error = error, query = prev_sql)
-        result = generate_sql_llm.invoke(prompt)
+    else: 
+        prompt = generate_sql_prompt_no_error.format(schema=schema, question=question, variables = variables)
+    
+    result = generate_sql_llm.invoke(prompt)
         
 
     return {"sql": result.sql, "attempts": attempts + 1}
+
+def select_check_sql(state: AgentState) -> dict:
+
+    ### prevents running queries for the following reasons
+    ### 1. multiple queries
+    ### 2. Modification queries (deletes, alter, etc...)
+
+    sql = state['sql']
+
+    ## list of forbidden words
+    forbidden = r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM)\b"
+
+    ## gets rid of block or line comments
+    sql_raw = state['sql'].strip().rstrip(";")
+    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)  # /* block */
+    sql = re.sub(r"--[^\n]*", " ", sql).strip().rstrip(";") # -- line
+
+    for text in (sql_raw, sql):
+        if ";" in text:
+            return {"error": "Only 1 sql statement is allowed"}
+        if re.search(forbidden, text.upper()):
+            return {"error": "Only read-only queries are allowed"}
+
+    if not re.match(r"\s*(SELECT|WITH)\b", sql.upper()):
+        return {"error": "Only SELECT queries are allowed"}
+
+    return {"error": None}
+
+
+
 
 def execute_sql(state: AgentState) -> dict:
 
@@ -126,7 +158,7 @@ def execute_sql(state: AgentState) -> dict:
 
     sql = state['sql']
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     cursor = conn.cursor()
 
     try: 
@@ -163,6 +195,7 @@ def refuse_out_of_scope(state:AgentState) -> dict:
     text_to_sql_logger.warning("refuse out of scope fired: question=%r reason =%r", question, scope_reason)
 
     return {"response":f"I wasn't able to answer the question '{question}' because it is out of scope. This is the reason: '{scope_reason}' Please try again.", "refused":True}
+
 
 def give_up(state: AgentState)-> dict:
 
